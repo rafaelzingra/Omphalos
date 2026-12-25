@@ -35,7 +35,7 @@ function iniciar() {
   const novo = destino === modelo
   if (!existsSync(destino)) throw new Error(`A pasta ${destino} não existe.`)
   const config = JSON.parse(readFileSync(join(modelo, 'inicio', 'metodo.config.json'), 'utf8'))
-  const origem = spawnSync('git', ['remote', 'get-url', 'origin'], { cwd: destino, encoding: 'utf8' }).stdout?.trim().replace(/\.git$/, '') ?? ''
+  const origem = spawnSync('git', ['remote', 'get-url', 'origin'], { cwd: destino, encoding: 'utf8' }).stdout?.trim().replaceAll('\\', '/').replace(/\.git$/, '') ?? ''
   if (origem.toLowerCase().endsWith(config.modelo.toLowerCase()) || v.repositorio.toLowerCase() === config.modelo.toLowerCase()) {
     throw new Error('Este é o próprio repositório modelo. Crie um repo novo a partir dele ou use --destino.')
   }

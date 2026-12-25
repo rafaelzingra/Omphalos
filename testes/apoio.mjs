@@ -7,6 +7,8 @@ import { fileURLToPath } from 'node:url'
 
 export const raiz = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 export const MODELO = 'rafaelzingra/omphalos'
+/** O Windows não executa o `gh` falso (script sem .exe) e chamaria o verdadeiro. Estes testes rodam no CI, em Linux. */
+export const comGhFalso = { skip: process.platform === 'win32' && 'o gh falso não roda no Windows' }
 export const git = (cwd, ...args) => execFileSync('git', ['-c', 'user.name=Teste', '-c', 'user.email=teste@exemplo.com', '-c', 'commit.gpgsign=false', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
 export const ler = (...p) => readFileSync(join(...p), 'utf8')
 export const gravar = (texto, ...p) => {
