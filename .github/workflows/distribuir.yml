@@ -1,0 +1,35 @@
+name: Atualizar os projetos
+
+# Depois do merge na main, abre um PR em cada projeto com a chave ligada.
+on:
+  push:
+    branches: [main]
+    paths: ['metodo/**', 'projetos.json']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: distribuir
+  cancel-in-progress: false
+
+jobs:
+  distribuir:
+    if: github.repository == 'rafaelzingra/omphalos'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Abrir os PRs
+        env:
+          GH_TOKEN: ${{ secrets.METODO_TOKEN }}
+        run: |
+          if [ -n "$GH_TOKEN" ]; then gh auth setup-git; fi
+          node scripts/distribuir.mjs

@@ -1,0 +1,730 @@
+#!/usr/bin/env node
+// Modo autônomo dos agentes (PM, Arquiteto, Dev, Revisor). Desligado é o padrão.
+//
+//   node metodo/scripts/autonomo.mjs liga               começa a trabalhar sozinho, a partir da próxima feature do roadmap
+//   node metodo/scripts/autonomo.mjs desliga            para depois do passo atual e gera o relatório
+//   node metodo/scripts/autonomo.mjs desliga --agora    interrompe na hora e gera o relatório
+//   node metodo/scripts/autonomo.mjs status             mostra se está ligado e em qual feature
+//   node metodo/scripts/autonomo.mjs retomar 022        faz o próximo liga retomar a 022 da branch que ela deixou no GitHub
+//
+// No Claude Code, os comandos /autonomo-liga e /autonomo-desliga (ou "liga/desliga o modo autônomo") rodam este script.
+// Os agentes trabalham num worktree separado (../<pasta>-autonomo), nunca na sua cópia do repo.
+// Antes de cada feature nova, o modo tenta deixar mergeável um PR aberto dele que esteja em conflito ou com CI vermelho
+// (label "pausado" no GitHub faz o PR ser ignorado). Regras do modo: metodo/modo-autonomo.md.
+import { spawn, spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, readFileSync, realpathSync, readdirSync, rmSync, writeFileSync, appendFileSync, openSync } from 'node:fs'
+import { basename, dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { lerConfig, ligado } from './comum.mjs'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const metodo = resolve(here, '..')
+const root = resolve(metodo, '..')
+const worktree = resolve(root, '..', `${basename(root)}-autonomo`)
+const windows = process.platform === 'win32'
+const stateDir = join(root, '.agents')
+const stateFile = join(stateDir, 'modo.json')
+const work = join(worktree, '.agents')
+const resumeFile = join(stateDir, 'retomar.json')
+const visao = 'docs/visao-do-produto.md'
+const concluidas = 'docs/visao-concluidas.md'
+// Preenchidos por carregarConfig() antes de qualquer comando.
+let config = {}
+let integracao = 'main'
+const featureTimeoutMs = 12 * 60 * 60 * 1000
+
+const readJson = (file, fallback) => (existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : fallback)
+const writeJson = (file, value) => writeFileSync(file, JSON.stringify(value, null, 2))
+const now = () => new Date().toISOString()
+const localTime = (iso) => (iso ? new Date(iso).toLocaleString('pt-BR') : '-')
+// Hora local do PC, para o modo.log e o nome do relatório baterem com o corpo do relatório: "2026-12-13 08:10:05".
+const localStamp = (date = new Date()) => {
+  const pad = (n) => String(n).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+}
+
+// O fetch às vezes falha sem mensagem logo depois de outro fetch (rede ou trava passageira do repositório):
+// tenta de novo até 3 vezes, com 5 s e 15 s de espera. O erro final traz código de saída, sinal e erro do spawn.
+function git(args, cwd = root) {
+  const attempts = args[0] === 'fetch' ? 3 : 1
+  for (let attempt = 1; ; attempt += 1) {
+    const result = spawnSync('git', args, { cwd, encoding: 'utf8' })
+    if (result.status === 0) return result.stdout.trim()
+    if (attempt < attempts) {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, attempt === 1 ? 5000 : 15000)
+      continue
+    }
+    const detail = [
+      `código ${result.status ?? '-'}`,
+      result.signal ? `sinal ${result.signal}` : '',
+      result.error ? `erro ${result.error.message}` : '',
+      attempts > 1 ? `${attempts} tentativas` : '',
+    ].filter(Boolean).join(', ')
+    throw new Error(`git ${args.join(' ')}: ${(result.stderr ?? '').trim() || 'sem mensagem'} (${detail})`)
+  }
+}
+
+// No Windows o "claude" pode ser um .cmd (instalação via npm), que só roda pelo shell. Com shell, o Node quer a linha
+// inteira numa string (DEP0190); os argumentos daqui não têm espaço nem aspas, então juntar com espaço basta.
+function claude(args, options, run = spawn) {
+  return windows ? run(['claude', ...args].join(' '), { ...options, shell: true }) : run('claude', args, options)
+}
+
+function alive(pid) {
+  if (!pid) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function log(message) {
+  mkdirSync(stateDir, { recursive: true })
+  appendFileSync(join(stateDir, 'modo.log'), `${localStamp()} ${message}\n`)
+}
+
+// ---------- escolha da próxima feature ----------
+
+// Lê a ordem do roadmap (cabeçalhos "### Feature NNN - Nome"), o status da tabela e o "Depende de" de cada uma.
+export function roadmap(text) {
+  const status = new Map()
+  for (const match of text.matchAll(/^\|\s*(\d{3})\s*\|[^|]*\|\s*([^|]*?)\s*\|/gm)) status.set(match[1], match[2])
+  const features = []
+  const blocks = text.split(/^### Feature /m).slice(1)
+  for (const block of blocks) {
+    const head = block.match(/^(\d{3}) - (.+)$/m)
+    if (!head) continue
+    const dependsLine = block.match(/\*\*Depende de:\*\*(.*)/)
+    const depends = dependsLine ? [...dependsLine[1].matchAll(/\b(\d{3})\b/g)].map((m) => m[1]) : []
+    const name = head[2].trim()
+    const slug = `${head[1]}-${name.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')}`
+    features.push({ id: head[1], name, slug, status: status.get(head[1]) ?? '⬜ Planejada', depends })
+  }
+  features.done = new Set([...status].filter(([, value]) => value.startsWith('✅')).map(([id]) => id))
+  return features
+}
+
+// Branches com PR aberto no GitHub, pelo gh. null se o gh não estiver disponível ou falhar.
+function openPrBranches() {
+  const result = spawnSync('gh', ['pr', 'list', '--state', 'open', '--limit', '500', '--json', 'headRefName', '--jq', '.[].headRefName'], { cwd: worktree, encoding: 'utf8' })
+  if (result.error || result.status !== 0) return null
+  return new Set(result.stdout.split('\n').map((line) => line.trim()).filter(Boolean))
+}
+
+// ---------- manutenção dos PRs abertos do modo ----------
+
+const pauseLabel = 'pausado'
+// Commit mais novo que isto na branch: alguém (o dono ou o dev dele) pode estar trabalhando nela agora.
+const busyMs = 2 * 60 * 60 * 1000
+const failed = new Set(['FAILURE', 'ERROR', 'TIMED_OUT', 'CANCELLED', 'ACTION_REQUIRED', 'STARTUP_FAILURE'])
+
+/**
+ * PRs abertos pelo modo autônomo (corpo com "## Modo autônomo", branch feat/* ou spec/*) que precisam de manutenção:
+ * conflito com a integração ou CI vermelho. Ignora o label "pausado", os já tentados neste liga e branch com commit recente.
+ * prs: saída de `gh pr list --json number,headRefName,labels,mergeable,body,statusCheckRollup`.
+ */
+export function maintenanceTargets(prs, { tried = [], lastCommitMs = () => 0, nowMs = Date.now() } = {}) {
+  const targets = []
+  for (const pr of prs) {
+    if (!/^(feat|spec)\//.test(pr.headRefName ?? '') || !(pr.body ?? '').includes('## Modo autônomo')) continue
+    if ((pr.labels ?? []).some((label) => label.name === pauseLabel) || tried.includes(pr.number)) continue
+    const conflict = pr.mergeable === 'CONFLICTING'
+    const red = (pr.statusCheckRollup ?? []).some((check) => failed.has(check.conclusion) || failed.has(check.state))
+    if (!conflict && !red) continue
+    if (nowMs - lastCommitMs(pr.headRefName) < busyMs) continue
+    targets.push({ number: pr.number, branch: pr.headRefName, motivo: [conflict && 'conflito com a branch de integração', red && 'CI vermelho'].filter(Boolean).join(' e ') })
+  }
+  return targets
+}
+
+function nextMaintenance(tried) {
+  const result = spawnSync('gh', ['pr', 'list', '--state', 'open', '--limit', '200', '--json', 'number,headRefName,labels,mergeable,body,statusCheckRollup'], { cwd: worktree, encoding: 'utf8' })
+  if (result.error || result.status !== 0) return null
+  const lastCommitMs = (branch) => {
+    const out = spawnSync('git', ['log', '-1', '--format=%ct', `origin/${branch}`], { cwd: worktree, encoding: 'utf8' })
+    return out.status === 0 ? Number(out.stdout.trim()) * 1000 : Date.now()
+  }
+  return maintenanceTargets(JSON.parse(result.stdout || '[]'), { tried, lastCommitMs })[0] ?? null
+}
+
+function nextFeature(attempted) {
+  const features = roadmap(readFileSync(join(worktree, visao), 'utf8'))
+  const { done } = features
+  // "<sha>\trefs/heads/<branch>" e "<sha>\trefs/pull/<n>/head", de uma vez só.
+  const remote = new Map(git(['ls-remote', 'origin', 'refs/heads/*', 'refs/pull/*/head'], worktree).split('\n').filter(Boolean).map((line) => line.split('\t').reverse()))
+  const prHeads = new Set([...remote].filter(([ref]) => ref.startsWith('refs/pull/')).map(([, sha]) => sha))
+  const openPrs = openPrBranches()
+  // Só PR aberto conta: um PR fechado pelo dono para retomar a feature não trava a branch. Sem o gh, compara pelo commit.
+  const hasPr = (branch) => (openPrs ? openPrs.has(branch) : prHeads.has(remote.get(`refs/heads/${branch}`)))
+  const toResume = readJson(resumeFile, {})
+  deleteMergedSpecBranches(done, remote)
+  const skipped = []
+  for (const feature of features) {
+    if (!feature.status.startsWith('⬜') || attempted.includes(feature.id)) continue
+    const missing = feature.depends.filter((id) => !done.has(id))
+    if (missing.length > 0) {
+      skipped.push({ id: feature.id, motivo: `aguarda merge de ${missing.join(', ')}` })
+      continue
+    }
+    // Branch no GitHub: ou é de uma execução que caiu ou foi interrompida (retoma), ou já tem PR/está com o dono (pula).
+    const branches = ['feat', 'spec'].map((kind) => `${kind}/${feature.slug}`).filter((b) => remote.has(`refs/heads/${b}`))
+    if (branches.length > 0) {
+      const withPr = branches.find(hasPr)
+      if (toResume[feature.id] && !withPr) return { feature: { ...feature, resume: branches[0] }, skipped }
+      if (withPr) markResume(feature.id, false)
+      skipped.push({ id: feature.id, motivo: withPr ? `a ${withPr} já tem PR` : `já existe a branch ${branches[0]} no GitHub, sem marca de retomada` })
+      continue
+    }
+    return { feature, skipped }
+  }
+  return { feature: null, skipped }
+}
+
+// No modo autônomo a spec/* nunca tem PR própria: ela entra na integração pelo PR único da feat/*. Depois que a feature
+// chega a ✅ na integração (merge do dono), a spec/* que sobrou no GitHub é apagada.
+function deleteMergedSpecBranches(done, remote) {
+  const file = join(worktree, concluidas)
+  const delivered = existsSync(file) ? roadmap(readFileSync(file, 'utf8')) : []
+  for (const feature of delivered) {
+    const branch = `spec/${feature.slug}`
+    if (!done.has(feature.id) || !remote.has(`refs/heads/${branch}`)) continue
+    const result = spawnSync('git', ['push', '--quiet', 'origin', '--delete', branch], { cwd: worktree, encoding: 'utf8' })
+    log(result.status === 0 ? `apaguei a ${branch}, já entregue na ${integracao}` : `não consegui apagar a ${branch}: ${result.stderr.trim()}`)
+  }
+}
+
+// Features que pararam no meio (PARAR, desliga --agora, queda sem resultado) e devem ser retomadas da branch no próximo liga.
+function markResume(id, resume) {
+  mkdirSync(stateDir, { recursive: true })
+  const list = readJson(resumeFile, {})
+  if (resume) list[id] = localStamp()
+  else delete list[id]
+  writeJson(resumeFile, list)
+}
+
+// ---------- status na visão do produto ----------
+
+// Grava a feature como "✅ Concluída" na tabela de status, na ordem do número. A linha vai no PR da feature, então só
+// chega à integração com o merge do dono; sem ela, a feature voltaria à fila quando a branch fosse apagada.
+export function markDone(text, id, name, note) {
+  const eol = text.includes('\r\n') ? '\r\n' : '\n'
+  const row = `| ${id} | ${name} | ✅ Concluída | ${note} |`
+  const lines = text.split(/\r?\n/)
+  const existing = lines.findIndex((line) => new RegExp(`^\\|\\s*${id}\\s*\\|`).test(line))
+  if (existing >= 0) lines[existing] = row
+  else {
+    const header = lines.findIndex((line) => /^\|\s*Feature\s*\|/.test(line))
+    if (header < 0) throw new Error('tabela de status não encontrada na visão do produto')
+    let at = header + 2
+    while (at < lines.length && (lines[at].match(/^\|\s*(\d{3})\s*\|/)?.[1] ?? '999') < id) at++
+    lines.splice(at, 0, row)
+  }
+  return lines.join(eol)
+}
+
+/** Tira o bloco "### Feature NNN" da visão do produto e o põe no fim do arquivo de concluídas. */
+export function moveDelivered(text, doneText, id) {
+  const block = text.match(new RegExp(`^### Feature ${id} - [\\s\\S]*?(?=^#{1,3} |^---\\r?$|(?![\\s\\S]))`, 'm'))?.[0]
+  if (!block) return { text, doneText }
+  return { text: text.replace(block, () => ''), doneText: `${doneText.trimEnd()}\n\n${block.trim()}\n` }
+}
+
+// Feature com código (entregue ou draft): o script, e não os agentes, acrescenta o ✅ na branch do PR. A linha só vale
+// com o merge do dono, então marcar também o draft não tem risco. PR só de docs (sem feat/*) fica sem ✅.
+function markDelivered(feature) {
+  const resultFile = join(work, 'resultados', `${feature.id}.md`)
+  const result = sections(readFileSync(resultFile, 'utf8'))
+  if (!/^(entregue|draft)/i.test(result.status ?? '')) return
+  const branch = `feat/${feature.slug}`
+  if (!git(['ls-remote', '--heads', 'origin', branch], worktree)) return
+  let wrote = false
+  let committed = false
+  try {
+    git(['fetch', '--quiet', 'origin', branch], worktree)
+    git(['checkout', '--quiet', '-B', branch, `origin/${branch}`], worktree)
+    const file = join(worktree, visao)
+    const doneFile = join(worktree, concluidas)
+    const pr = (result.pr ?? '').match(/\/pull\/(\d+)/)
+    const marked = markDone(readFileSync(file, 'utf8'), feature.id, feature.name, pr ? `PR #${pr[1]}.` : 'Modo autônomo.')
+    const moved = moveDelivered(marked, readFileSync(doneFile, 'utf8'), feature.id)
+    wrote = true
+    writeFileSync(file, moved.text)
+    writeFileSync(doneFile, moved.doneText)
+    git(['add', visao, concluidas], worktree)
+    git(['commit', '--quiet', '-m', `docs: feature ${feature.id} concluída na visão do produto`], worktree)
+    committed = true
+    git(['push', '--quiet', 'origin', branch], worktree)
+    log(`${feature.id} marcada como concluída na visão do produto, na ${branch}`)
+  } catch (error) {
+    log(`não consegui marcar a ${feature.id} como concluída: ${error.message}`)
+    // Desfaz só o que esta função fez (o aviso vai para o resultado), senão a próxima volta pararia por trabalho
+    // não enviado. Nada de reset --hard: se a falha foi no fetch ou no checkout, o worktree pode ter trabalho dos agentes.
+    const undo = (args) => spawnSync('git', args, { cwd: worktree })
+    if (committed) undo(['reset', '--quiet', '--soft', 'HEAD~1'])
+    if (wrote) undo(['restore', '--staged', '--worktree', visao, concluidas])
+    appendFileSync(resultFile, `\n- Antes do merge, marcar a ${feature.id} como ✅ Concluída na tabela de status da visão do produto (o script não conseguiu: ${error.message}).\n`)
+  }
+}
+
+// ---------- preparação do worktree ----------
+
+function frontmatter(text) {
+  const match = text.match(/^---\n([\s\S]*?)\n---\n([\s\S]*)$/)
+  const meta = {}
+  for (const line of match[1].split('\n')) {
+    const [key, ...rest] = line.split(':')
+    const value = rest.join(':').trim()
+    meta[key.trim()] = /^\d+$/.test(value) ? Number(value) : value === 'true' ? true : value
+  }
+  return { meta, body: match[2].trim() }
+}
+
+// Texto do método com os dados deste projeto no lugar das {{CHAVES}}. Chave sem valor é erro, não texto solto no prompt.
+export function fillPrompt(text, values) {
+  return text.replace(/\r\n/g, '\n').replace(/\{\{([A-Z_]+)\}\}/g, (_, key) => {
+    if (values[key] === undefined) throw new Error(`o texto do método pede {{${key}}}, que não tem valor`)
+    return values[key]
+  })
+}
+
+const protectedBranches = (cfg) => [...new Set([cfg.branch_principal, cfg.branch_integracao])]
+
+export function promptValues(cfg) {
+  const names = {
+    preparar: 'Preparar (só se ainda não estiver preparado)', formatar: 'Formatar', lint: 'Lint', build: 'Build',
+    teste_afetado: 'Só os testes afetados', teste_completo: 'Suíte completa',
+  }
+  return {
+    PROJETO: cfg.projeto, REPO: cfg.repositorio, INTEGRACAO: cfg.branch_integracao, VISAO: visao,
+    PROTEGIDAS: protectedBranches(cfg).map((b) => `\`${b}\``).join(' ou '),
+    LIMITE_DE_DADOS: cfg.limite_de_dados || 'o descrito em `docs/arquitetura.md`.',
+    TESTE_COMPLETO: cfg.comandos.teste_completo ?? '',
+    // Cada comando é um texto ou uma lista (por exemplo, o teste afetado do servidor e o da tela).
+    COMANDOS: Object.entries(names).flatMap(([key, name]) => {
+      const list = [cfg.comandos[key] ?? []].flat().filter(Boolean)
+      return list.length ? [`- ${name}: ${list.map((c) => `\`${c}\``).join(' ou ')}`] : []
+    }).join('\n'),
+  }
+}
+
+const readPrompt = (file, values = {}) => fillPrompt(readFileSync(join(metodo, file), 'utf8'), { ...promptValues(config), ...values })
+
+export function denyRules(rules, cfg) {
+  const deny = [...rules.deny, ...protectedBranches(cfg).flatMap((b) => rules.deny_por_branch.map((rule) => rule.replaceAll('{{BRANCH}}', b)))]
+  if (cfg.branch_principal !== cfg.branch_integracao) deny.push(`Bash(git merge *origin/${cfg.branch_principal}*)`)
+  return [...deny, ...cfg.travas_extras]
+}
+
+function prepareWorktree() {
+  git(['fetch', '--quiet', 'origin', integracao])
+  if (!existsSync(worktree)) git(['worktree', 'add', '--detach', worktree, `origin/${integracao}`])
+  mkdirSync(join(work, 'resultados'), { recursive: true })
+  // Agentes e travas só existem nesta execução: nada vai para .claude/ da sua cópia.
+  const agents = {}
+  for (const file of readdirSync(join(metodo, 'agentes'))) {
+    const { meta, body } = frontmatter(readPrompt(join('agentes', file)))
+    const { name, tools, disallowedTools, ...rest } = meta
+    agents[name] = { ...rest, model: config.modelo_ia, prompt: body }
+    if (tools) agents[name].tools = tools.split(',').map((t) => t.trim())
+    if (disallowedTools) agents[name].disallowedTools = disallowedTools.split(',').map((t) => t.trim())
+  }
+  writeJson(join(work, 'agentes.json'), agents)
+  // Regras "/caminho" de um arquivo passado com --settings ancoram na pasta do arquivo (.agents/), não no worktree.
+  // Por isso viram caminhos absolutos ("//c/Users/..." no Windows) do worktree.
+  const posix = worktree.replace(/\\/g, '/').replace(/^([A-Za-z]):/, (_, drive) => `/${drive.toLowerCase()}`)
+  const deny = denyRules(readJson(join(metodo, 'travas.json'), {}), config)
+  const settings = { permissions: {} }
+  settings.permissions.deny = deny.map((rule) => rule.replace(/^((?:Edit|Write|Read)\()\//, `$1/${posix}/`))
+  writeJson(join(work, 'settings.json'), settings)
+}
+
+/**
+ * Trabalho que o reset do worktree apagaria: arquivos sem commit e commits sem push na branch atual.
+ * Devolve a descrição para o relatório, ou null se não há nada a perder.
+ */
+function unsavedWork() {
+  if (!existsSync(worktree)) return null
+  const dirty = git(['status', '--porcelain'], worktree).split('\n').filter(Boolean).length
+  const branch = git(['branch', '--show-current'], worktree)
+  // Commits que não estão em nenhuma ref do GitHub. As refs dos PRs entram na conta: depois de um merge squash com a
+  // branch apagada, os commits da feature continuam na ref do PR, e não contam como "sem push".
+  // As refs dos PRs ficam fora de refs/remotes para não aparecerem como branches na sua cópia (o worktree divide as refs).
+  git(['fetch', '--quiet', 'origin', '+refs/heads/*:refs/remotes/origin/*', '+refs/pull/*/head:refs/agentes/pr/*'], worktree)
+  const ahead = Number(git(['rev-list', '--count', 'HEAD', '--not', '--remotes=origin', '--glob=refs/agentes/pr/*'], worktree))
+  if (dirty === 0 && ahead === 0) return null
+  const parts = [ahead ? `${ahead} commit(s) sem push` : '', dirty ? `${dirty} arquivo(s) sem commit` : ''].filter(Boolean).join(' e ')
+  return `Trabalho não enviado no worktree \`${worktree}\`${branch ? `, branch \`${branch}\`` : ''}: ${parts}. `
+    + 'O modo parou sem apagar nada; retome a feature a partir dali (ou descarte o trabalho) antes de ligar de novo.'
+}
+
+// Teste morto no meio (taskkill /F, queda do claude -p) pode deixar banco ou servidor de teste no ar.
+function cleanTests() {
+  if (!existsSync(worktree) || !config.comandos.limpar_testes) return
+  spawnSync(config.comandos.limpar_testes, { cwd: worktree, stdio: 'ignore', windowsHide: true, shell: true })
+}
+
+// Docker fora derruba os testes do Dev. Se o projeto usa, tenta abrir o Docker Desktop e espera até 5 min.
+function ensureDocker() {
+  const up = () => spawnSync('docker', ['info'], { stdio: 'ignore', windowsHide: true }).status === 0
+  if (!ligado(config.usa_docker, 'usa_docker') || up()) return true
+  log('Docker fora do ar: tentando abrir e esperando até 5 min')
+  // Instalação para todos os usuários ou só para o usuário atual. Sem o executável, só espera.
+  const desktop = windows && [
+    join(process.env.ProgramFiles ?? 'C:\\Program Files', 'Docker', 'Docker', 'Docker Desktop.exe'),
+    join(process.env.LOCALAPPDATA ?? '', 'Programs', 'DockerDesktop', 'Docker Desktop.exe'),
+  ].find((file) => existsSync(file))
+  if (desktop) {
+    const child = spawn(desktop, [], { detached: true, stdio: 'ignore' })
+    child.on('error', (error) => log(`não consegui abrir o Docker Desktop: ${error.message}`))
+    child.unref()
+  }
+  for (let i = 0; i < 10; i += 1) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000)
+    if (up()) return true
+  }
+  return false
+}
+
+function resetWorktree() {
+  git(['fetch', '--quiet', 'origin'], worktree)
+  git(['checkout', '--quiet', '--detach', `origin/${integracao}`], worktree)
+  git(['reset', '--quiet', '--hard', `origin/${integracao}`], worktree)
+  git(['clean', '-fdq', '-e', '.agents', '-e', 'node_modules'], worktree)
+}
+
+// ---------- execução de uma feature ----------
+
+function runFeature(feature, state) {
+  const today = new Date().toISOString().slice(0, 10)
+  return runSession(featurePrompt(feature, today), `${today}-${feature.id}`, state)
+}
+
+function runMaintenance(target, state) {
+  const today = new Date().toISOString().slice(0, 10)
+  const prompt = readPrompt('manutencao.md', { PR: String(target.number), BRANCH: target.branch, MOTIVO: target.motivo, DATA: today })
+  return runSession(prompt, `${today}-pr-${target.number}`, state)
+}
+
+function featurePrompt(feature, today) {
+  return readPrompt('orquestrador.md', {
+    ID: feature.id,
+    NOME: feature.name,
+    SLUG: feature.slug,
+    DATA: today,
+    RETOMADA: feature.resume
+      ? `Retomada: uma execução anterior desta feature parou no meio. Você já está na branch \`${feature.resume}\`, com o que ela enviou. `
+        + `Antes do passo 1, veja o que já está pronto (\`git log origin/${integracao}..HEAD\`, os arquivos em \`specs/${feature.slug}/\`, o \`review-notes.md\` e as tasks marcadas no \`tasks.md\`) e continue do primeiro passo que falta, sem refazer nem apagar o que já existe. Não crie de novo uma branch que já existe.`
+      : `Você está num worktree separado, em \`origin/${integracao}\` limpo.`,
+  })
+}
+
+function runSession(prompt, logName, state) {
+  mkdirSync(join(work, 'logs'), { recursive: true })
+  // stream-json grava cada passo enquanto a sessão roda (json só gravaria no fim).
+  const out = openSync(join(work, 'logs', `${logName}.jsonl`), 'a')
+  const args = ['-p', '--model', config.modelo_ia, '--permission-mode', 'auto', '--max-turns', '200', '--output-format', 'stream-json', '--verbose',
+    '--settings', '.agents/settings.json', '--agents', '.agents/agentes.json']
+  const env = {
+    ...process.env,
+    CLAUDE_CODE_RETRY_WATCHDOG: '1',
+    // Com -p, a sessão termina quando o orquestrador encerra o turno, e mata o que estiver em segundo plano
+    // Agentes e comandos rodam sempre em primeiro plano.
+    CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1',
+    // Em primeiro plano, a suíte completa no Windows pode passar dos 10 min padrão do Bash.
+    BASH_MAX_TIMEOUT_MS: String(30 * 60 * 1000),
+    CLAUDE_CODE_RETRY_WATCHDOG_USAGE_LIMIT_RECHECK_MS: '900000',
+    // Espera a janela de 5 horas liberar; o limite semanal passa disso e encerra a feature.
+    CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS: String(6 * 60 * 60 * 1000),
+  }
+  return new Promise((resolvePromise) => {
+    const child = claude(args, { cwd: worktree, env, stdio: ['pipe', out, out], windowsHide: true })
+    state.claudePid = child.pid
+    writeJson(stateFile, state)
+    const timer = setTimeout(() => kill(child.pid), featureTimeoutMs)
+    child.stdin.end(prompt)
+    child.on('error', (error) => {
+      log(`erro ao iniciar o claude: ${error.message}`)
+      clearTimeout(timer)
+      resolvePromise(1)
+    })
+    child.on('exit', (code) => {
+      clearTimeout(timer)
+      resolvePromise(code ?? 1)
+    })
+  })
+}
+
+// Causa do fim da sessão, lida do último evento "result" do log stream-json da feature.
+function sessionEnd(feature) {
+  const logs = join(work, 'logs')
+  const files = existsSync(logs) ? readdirSync(logs).filter((f) => f.endsWith(`-${feature.id}.jsonl`)).sort() : []
+  const lines = files.length ? readFileSync(join(logs, files.at(-1)), 'utf8').trim().split('\n') : []
+  const last = lines.reverse().find((line) => line.includes('"type":"result"'))
+  if (!last) return 'A sessão do claude não chegou ao fim normal: foi encerrada à força (timeout de 12 h, desliga --agora, queda do processo ou do PC).'
+  try {
+    const event = JSON.parse(last)
+    const detail = String(event.result ?? '').replace(/\s+/g, ' ').slice(0, 300)
+    return `A sessão do claude terminou com \`${event.subtype ?? '?'}\`${event.is_error ? ' (erro)' : ''}${detail ? `: "${detail}"` : ''}.`
+  } catch {
+    return 'Não consegui ler o último evento do log.'
+  }
+}
+
+function kill(pid) {
+  if (!alive(pid)) return
+  if (windows) spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'])
+  else {
+    try {
+      process.kill(-pid, 'SIGTERM')
+    } catch {
+      process.kill(pid, 'SIGTERM')
+    }
+  }
+}
+
+async function loop() {
+  const state = readJson(stateFile, {})
+  state.pid = process.pid
+  let failures = 0
+  try {
+    while (!existsSync(join(work, 'PARAR'))) {
+      const unsaved = unsavedWork()
+      if (unsaved) {
+        state.pendente = unsaved
+        state.fim = 'Parado para não apagar trabalho não enviado.'
+        break
+      }
+      if (!ensureDocker()) {
+        state.fim = 'Parado porque o Docker não subiu em 5 min (os testes do Dev dependem dele). Abra o Docker Desktop e ligue de novo.'
+        break
+      }
+      resetWorktree()
+      state.mantidos ??= []
+      const target = nextMaintenance(state.mantidos.map((m) => m.pr))
+      if (target) {
+        state.mantidos.push({ pr: target.number, branch: target.branch, motivo: target.motivo })
+        state.atual = { id: `PR #${target.number}`, nome: `manutenção (${target.motivo})`, inicio: now(), retomada: null }
+        writeJson(stateFile, state)
+        log(`manutenção do PR #${target.number} (${target.branch}): ${target.motivo}`)
+        git(['checkout', '--quiet', '-B', target.branch, `origin/${target.branch}`], worktree)
+        const code = await runMaintenance(target, state)
+        cleanTests()
+        log(`fim da manutenção do PR #${target.number} (saída ${code})`)
+        state.atual = null
+        writeJson(stateFile, state)
+        continue
+      }
+      const { feature, skipped } = nextFeature(state.tentadas)
+      if (feature?.resume) git(['checkout', '--quiet', '-B', feature.resume, `origin/${feature.resume}`], worktree)
+      for (const item of skipped) {
+        if (!state.puladas.some((p) => p.id === item.id)) state.puladas.push(item)
+      }
+      if (!feature) {
+        state.fim = 'Fila vazia: nenhuma feature planejada com dependências já mergeadas.'
+        break
+      }
+      state.atual = { id: feature.id, nome: feature.name, inicio: now(), retomada: feature.resume ?? null }
+      state.tentadas.push(feature.id)
+      writeJson(stateFile, state)
+      log(`início da ${feature.id}${feature.resume ? ` (retomada da ${feature.resume})` : ''}`)
+      rmSync(join(work, 'resultados', `${feature.id}.md`), { force: true })
+      const code = await runFeature(feature, state)
+      cleanTests()
+      const resultFile = join(work, 'resultados', `${feature.id}.md`)
+      const hasResult = existsSync(resultFile)
+      log(`fim da ${feature.id} (saída ${code}, resultado ${hasResult ? 'gravado' : 'ausente'})`)
+      if (hasResult) markDelivered(feature)
+      if (!hasResult) {
+        writeFileSync(resultFile, `# ${feature.id} ${feature.name}\n\n## Status\n\ntravada\n\n## Precisa do dono\n\n- A execução terminou sem resultado (código ${code}). ${sessionEnd(feature)} O que já tinha sido enviado é retomado da branch no próximo liga. Log em \`${join(work, 'logs')}\`.\n`)
+        failures += 1
+      } else failures = 0
+      const status = hasResult ? (sections(readFileSync(resultFile, 'utf8')).status ?? '') : ''
+      markResume(feature.id, !hasResult || /^interrompida/i.test(status))
+      state.atual = null
+      writeJson(stateFile, state)
+      if (failures >= 2) {
+        state.fim = 'Parado depois de 2 features seguidas sem resultado (provável limite de uso ou ambiente).'
+        break
+      }
+    }
+    if (!state.fim) state.fim = 'Parado pelo desliga.'
+  } catch (error) {
+    state.fim = `Parado por erro: ${error.message}`
+  }
+  state.ativo = false
+  state.atual = null
+  state.parado = now()
+  writeJson(stateFile, state)
+  log(state.fim)
+  writeReport(state)
+}
+
+// ---------- relatório ----------
+
+function sections(text) {
+  const result = {}
+  for (const part of text.replace(/\r\n/g, '\n').split(/^## /m).slice(1)) {
+    const [title, ...body] = part.split('\n')
+    result[title.trim().toLowerCase()] = body.join('\n').trim()
+  }
+  return result
+}
+
+function writeReport(state) {
+  const dir = join(work, 'resultados')
+  const results = (state.tentadas ?? [])
+    .filter((id) => existsSync(join(dir, `${id}.md`)))
+    .map((id) => ({ id, ...sections(readFileSync(join(dir, `${id}.md`), 'utf8')) }))
+  const maintenance = (state.mantidos ?? []).map((m) => {
+    const file = join(dir, `manutencao-${m.pr}.md`)
+    return { ...m, ...(existsSync(file) ? sections(readFileSync(file, 'utf8')) : { status: 'sem resultado (a sessão caiu ou foi interrompida)' }) }
+  })
+  const maintenanceNeeds = maintenance.filter((m) => m['precisa do dono'] && !/^-?\s*nenhum[a]?\.?$/i.test(m['precisa do dono']))
+    .map((m) => `### PR #${m.pr}\n\n${m['precisa do dono']}`).join('\n\n')
+  const pick = (key) => results.filter((r) => r[key] && !/^-?\s*nenhum[a]?\.?$/i.test(r[key])).map((r) => `### ${r.id}\n\n${r[key]}`).join('\n\n')
+  const lines = [
+    `# Relatório do modo autônomo`,
+    '',
+    `Ligado em ${localTime(state.inicio)}, ${state.ativo ? 'ainda rodando' : `parado em ${localTime(state.parado)}`}. ${state.fim ?? ''}`,
+    state.atual ? `\nEm andamento: ${state.atual.id} ${state.atual.nome}, desde ${localTime(state.atual.inicio)}. O relatório é refeito quando ela terminar.` : '',
+    '',
+    '## Precisa de você',
+    '',
+    [state.pendente ? `- ${state.pendente}` : '', pick('precisa do dono'), maintenanceNeeds].filter(Boolean).join('\n\n')
+      || 'Nada além de revisar e mergear os PRs abaixo.',
+    '',
+    '## Entregue',
+    '',
+    results.length ? results.map((r) => `- **${r.id}**: ${(r.status ?? '?').split('\n')[0].replace(/\.$/, '')}. ${(r.pr ?? 'sem PR').split('\n').join(' ')}`).join('\n') : 'Nenhuma feature terminou.',
+    '',
+    '## Manutenção de PRs',
+    '',
+    maintenance.length ? maintenance.map((m) => `- PR #${m.pr} (${m.motivo}): ${(m.status ?? '?').split('\n')[0]}`).join('\n') : 'Nenhum PR precisou.',
+    '',
+    '## Decisões tomadas pelos agentes',
+    '',
+    pick('decisões') || 'Nenhuma.',
+    '',
+    '## Features puladas',
+    '',
+    (state.puladas ?? []).map((p) => `- ${p.id}: ${p.motivo}`).join('\n') || 'Nenhuma.',
+    '',
+    `Detalhes por feature em \`${dir}\`. Logs em \`${join(work, 'logs')}\`.`,
+    '',
+  ]
+  const reports = join(stateDir, 'relatorios')
+  mkdirSync(reports, { recursive: true })
+  const file = join(reports, `${localStamp().slice(0, 16).replace(/[: ]/g, '-')}.md`)
+  writeFileSync(file, lines.join('\n'))
+  state.relatorio = file
+  writeJson(stateFile, state)
+  return file
+}
+
+// ---------- comandos ----------
+
+function liga() {
+  const state = readJson(stateFile, {})
+  if (state.ativo && alive(state.pid)) {
+    console.log(`O modo autônomo já está ligado${state.atual ? `, trabalhando na ${state.atual.id}` : ''}.`)
+    return
+  }
+  const check = claude(['--version'], { encoding: 'utf8' }, spawnSync)
+  if (check.status !== 0) {
+    console.error('Não achei o comando "claude" no PATH. Instale o Claude Code CLI e tente de novo.')
+    process.exit(1)
+  }
+  if (ligado(config.usa_docker, 'usa_docker') && spawnSync('docker', ['info'], { stdio: 'ignore' }).status !== 0) {
+    console.log('Aviso: o Docker não respondeu. Os testes do Dev vão falhar até o Docker Desktop estar aberto.')
+  }
+  if (!config.comandos.teste_completo) {
+    console.error('Falta "comandos.teste_completo" no metodo.config.json: sem testes, os agentes não sabem quando uma feature está pronta.')
+    process.exit(1)
+  }
+  prepareWorktree()
+  rmSync(join(work, 'PARAR'), { force: true })
+  rmSync(join(work, 'resultados'), { recursive: true, force: true })
+  mkdirSync(join(work, 'resultados'), { recursive: true })
+  mkdirSync(stateDir, { recursive: true })
+  const fresh = { ativo: true, inicio: now(), worktree, tentadas: [], puladas: [], mantidos: [], atual: null }
+  writeJson(stateFile, fresh)
+  const out = openSync(join(stateDir, 'modo.log'), 'a')
+  const child = spawn(process.execPath, [fileURLToPath(import.meta.url), '_loop'], {
+    cwd: root, detached: true, stdio: ['ignore', out, out], windowsHide: true,
+  })
+  child.unref()
+  fresh.pid = child.pid
+  writeJson(stateFile, fresh)
+  console.log(`Modo autônomo LIGADO. Os agentes trabalham em ${worktree}, a partir da próxima feature planejada do roadmap.`)
+  console.log('Deixe o computador ligado, sem suspender. Para desligar: /autonomo-desliga.')
+}
+
+function desliga(immediately) {
+  const state = readJson(stateFile, null)
+  if (!state) {
+    console.log('O modo autônomo nunca foi ligado nesta cópia. Está desligado.')
+    return
+  }
+  if (state.ativo && alive(state.pid)) {
+    mkdirSync(work, { recursive: true })
+    writeFileSync(join(work, 'PARAR'), immediately ? 'agora' : 'depois do passo atual')
+    if (immediately) {
+      kill(state.claudePid)
+      kill(state.pid)
+      cleanTests()
+      if (/^\d{3}$/.test(state.atual?.id ?? '')) markResume(state.atual.id, true)
+      state.ativo = false
+      state.parado = new Date().toISOString()
+      state.fim = 'Interrompido na hora pelo desliga --agora.'
+      if (state.atual) state.puladas.push({ id: state.atual.id, motivo: 'interrompida no meio; o próximo liga retoma da branch' })
+      state.atual = null
+    } else {
+      state.fim = 'Desligado: os agentes param depois do passo atual.'
+    }
+    writeJson(stateFile, state)
+  }
+  const file = writeReport(state)
+  console.log(readFileSync(file, 'utf8'))
+  console.log(`Relatório salvo em ${file}`)
+}
+
+function status() {
+  const state = readJson(stateFile, null)
+  if (!state || !state.ativo || !alive(state.pid)) {
+    console.log(`Modo autônomo DESLIGADO.${state?.relatorio ? ` Último relatório: ${state.relatorio}` : ''}`)
+    return
+  }
+  console.log(`Modo autônomo LIGADO desde ${localTime(state.inicio)}.`)
+  console.log(state.atual ? `Trabalhando na ${state.atual.id} ${state.atual.nome} desde ${localTime(state.atual.inicio)}.` : 'Escolhendo a próxima feature.')
+  console.log(`Já tentadas: ${state.tentadas.join(', ') || 'nenhuma'}.`)
+}
+
+async function main() {
+  config = lerConfig(root)
+  integracao = config.branch_integracao
+  const [command, option] = process.argv.slice(2)
+  if (command === 'liga') liga()
+  else if (command === 'desliga') desliga(process.argv.includes('--agora'))
+  else if (command === 'status' || command === undefined) status()
+  else if (command === '_loop') await loop()
+  else if (command === 'retomar' && /^\d{3}$/.test(option ?? '')) {
+    // Marca à mão uma feature para o próximo liga retomar da branch.
+    markResume(option, true)
+    console.log(`A ${option} será retomada da branch spec/feat no próximo liga, se ainda não tiver PR.`)
+  } else if (command === 'fila') {
+    // Diagnóstico: a fila que o modo seguiria, lendo a visão do produto desta cópia.
+    for (const f of roadmap(readFileSync(join(root, visao), 'utf8'))) console.log(`${f.id} | ${f.status} | depende de ${f.depends.join(', ') || '-'} | ${f.slug}`)
+  } else {
+    console.error('Use: node metodo/scripts/autonomo.mjs liga | desliga [--agora] | status | fila | retomar <id>')
+    process.exitCode = 2
+  }
+}
+
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((error) => {
+    console.error(error.message)
+    process.exitCode = 1
+  })
+}

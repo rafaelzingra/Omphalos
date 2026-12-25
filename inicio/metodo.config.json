@@ -1,0 +1,22 @@
+{
+  "projeto": "{{PROJETO}}",
+  "dono": "{{DONO}}",
+  "repositorio": "{{REPOSITORIO}}",
+  "modelo": "rafaelzingra/omphalos",
+  "atualizar_metodo": "{{ATUALIZAR}}",
+  "branch_principal": "main",
+  "branch_integracao": "{{INTEGRACAO}}",
+  "limite_de_dados": "",
+  "usa_docker": "não",
+  "modelo_ia": "sonnet",
+  "travas_extras": [],
+  "comandos": {
+    "preparar": "",
+    "formatar": "",
+    "lint": "",
+    "build": "",
+    "teste_afetado": "",
+    "teste_completo": "",
+    "limpar_testes": ""
+  }
+}
