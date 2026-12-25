@@ -1,0 +1,20 @@
+# Dependências e build
+node_modules/
+dist/
+build/
+target/
+*.log
+
+# Segredos
+.env
+.env.*
+!.env.example
+
+# Editor e sistema
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Modo autônomo dos agentes (estado, logs e relatórios locais)
+.agents/

@@ -1,0 +1,20 @@
+{
+  "usa_docker": "sim",
+  "travas_extras": [
+    "Bash(aws *)",
+    "Bash(terraform apply*)",
+    "Bash(terraform destroy*)",
+    "Bash(terraform import*)"
+  ],
+  "comandos": {
+    "preparar": "npm --prefix frontend ci",
+    "formatar": "cd backend && ./mvnw -B -q spotless:apply",
+    "lint": "npm --prefix frontend run lint",
+    "build": "npm --prefix frontend run build && cd backend && ./mvnw -B -DskipTests package",
+    "teste_afetado": [
+      "cd backend && ./mvnw -B test -Dtest=<Classe>",
+      "cd frontend && npx playwright test tests/<arquivo>.spec.ts"
+    ],
+    "teste_completo": "npm --prefix frontend run test && cd backend && ./mvnw -B verify"
+  }
+}
