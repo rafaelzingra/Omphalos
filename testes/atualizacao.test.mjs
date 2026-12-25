@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { cenario, git, gravar, ler, novaVersao } from './apoio.mjs'
+import { cenario, comGhFalso, git, gravar, ler, novaVersao } from './apoio.mjs'
 import { proxima, vazamentos } from '../metodo/scripts/propor.mjs'
 import { comparar } from '../metodo/scripts/comum.mjs'
 
 const BRANCH = 'metodo/atualizacao'
 
-test('merge no modelo abre PR no projeto, trocando só metodo/', () => {
+test('merge no modelo abre PR no projeto, trocando só metodo/', comGhFalso, () => {
   const { a, modelo, projeto } = cenario()
   gravar('código\n', projeto, 'src/app.txt')
   a.enviar(projeto, 'código')
@@ -38,7 +38,7 @@ test('merge no modelo abre PR no projeto, trocando só metodo/', () => {
   assert.equal(a.prs().length, 2)
 })
 
-test('chave desligada não recebe nada, mas atualiza à mão', () => {
+test('chave desligada não recebe nada, mas atualiza à mão', comGhFalso, () => {
   const { a, modelo, projeto } = cenario({ atualizar: 'não' })
   novaVersao(a, modelo, '9.0.0')
   assert.match(a.rodar(modelo, 'scripts/distribuir.mjs').saida, /desligada/)
@@ -59,7 +59,7 @@ test('método alterado no projeto não é apagado', () => {
   assert.equal(a.prs().length, 0)
 })
 
-test('projeto com problema não impede os outros, e a falha aparece', () => {
+test('projeto com problema não impede os outros, e a falha aparece', comGhFalso, () => {
   const { a, modelo } = cenario()
   gravar('["fulano/sumiu", "fulano/padaria"]\n', modelo, 'projetos.json')
   novaVersao(a, modelo, '9.0.0')
@@ -80,7 +80,7 @@ test('sem projetos termina bem; com projetos e sem chave, falha com explicação
   assert.equal(a.rodar(modelo, 'scripts/distribuir.mjs').status, 0)
 })
 
-test('proposta do projeto vira PR no modelo e, depois do merge, volta como atualização', () => {
+test('proposta do projeto vira PR no modelo e, depois do merge, volta como atualização', comGhFalso, () => {
   const { a, modelo, projeto } = cenario()
   gravar(`${ler(projeto, 'metodo/testes.md')}\nRegra aprendida.\n`, projeto, 'metodo/testes.md')
   const antes = ler(modelo, 'metodo/VERSAO').trim()
