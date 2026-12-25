@@ -72,6 +72,7 @@ test('projeto com problema não impede os outros, e a falha aparece', () => {
 test('sem projetos termina bem; com projetos e sem chave, falha com explicação', () => {
   const { a, modelo } = cenario()
   delete a.env.GH_TOKEN
+  a.env.GITHUB_ACTIONS = 'true'
   const sem = a.rodar(modelo, 'scripts/distribuir.mjs')
   assert.equal(sem.status, 1)
   assert.match(sem.saida, /METODO_TOKEN/)

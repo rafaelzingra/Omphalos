@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Abre, em cada projeto do projetos.json com a chave ligada, o PR que atualiza a pasta metodo/.
-// Roda no GitHub Actions depois do merge na main (.github/workflows/distribuir.yml). Precisa de GH_TOKEN.
+// Roda no GitHub Actions depois do merge na main (.github/workflows/distribuir.yml), com o
+// secret METODO_TOKEN. No computador, roda à mão com o login do gh: node scripts/distribuir.mjs
 import { appendFileSync, readFileSync, rmSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -22,7 +23,7 @@ const relatar = (linha) => {
   console.log(linha)
 }
 if (projetos.length === 0) relatar('Nenhum projeto em projetos.json. Nada a fazer.')
-else if (!process.env.GH_TOKEN) {
+else if (process.env.GITHUB_ACTIONS && !process.env.GH_TOKEN) {
   relatar('❌ Falta o secret METODO_TOKEN. O README explica como criar.')
   process.exitCode = 1
 } else {

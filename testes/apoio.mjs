@@ -39,6 +39,7 @@ console.log(JSON.stringify(r))
   const env = { ...process.env, METODO_GIT_BASE: join(base, 'remoto'), PATH: `${bin}${delimiter}${process.env.PATH}`, GH_TOKEN: 'falso',
     GIT_CONFIG_COUNT: '3', GIT_CONFIG_KEY_0: 'user.name', GIT_CONFIG_VALUE_0: 'Teste', GIT_CONFIG_KEY_1: 'user.email', GIT_CONFIG_VALUE_1: 'teste@exemplo.com', GIT_CONFIG_KEY_2: 'commit.gpgsign', GIT_CONFIG_VALUE_2: 'false' }
   delete env.GITHUB_STEP_SUMMARY
+  delete env.GITHUB_ACTIONS
   const a = {
     base, bin, env,
     remoto: (repo) => join(base, 'remoto', `${repo}.git`),

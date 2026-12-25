@@ -39,6 +39,8 @@ O modelo precisa de uma chave para abrir PR nos outros repositórios:
 
 A cada projeto novo, inclua o repositório na chave e no `projetos.json`. Quando a chave vencer, o workflow "Atualizar os projetos" falha e basta trocá-la.
 
+Sem GitHub Actions disponível (repositório privado com a cota do mês esgotada, por exemplo), atualize a cópia local e rode `node scripts/distribuir.mjs` no computador. Ele usa o login do `gh` e dispensa a chave.
+
 ## Privacidade
 
 Nada pessoal ou de um projeto específico entra aqui: a verificação do PR recusa e-mails e segredos, e o comando que propõe mudanças recusa textos com o nome do projeto, do dono ou do repositório de origem.
