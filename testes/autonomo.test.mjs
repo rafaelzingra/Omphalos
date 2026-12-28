@@ -1,10 +1,34 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { chmodSync, mkdirSync, readdirSync } from 'node:fs'
 import { test } from 'node:test'
 import { cenario, existsSync, git, gravar, join, ler, raiz } from './apoio.mjs'
-import { addOwnerItem, denyRules, fillPrompt, maintenanceTargets, markDone, mergeEnabled, mergeStep, moveDelivered, resultHold, promptValues, roadmap } from '../metodo/scripts/autonomo.mjs'
+import { addOwnerItem, denyRules, fillPrompt, maintenanceTargets, markDone, mergeEnabled, mergeStep, moveDelivered, parallelFeatures, promptValues, resultHold, roadmap, singleFile, slotPorts } from '../metodo/scripts/autonomo.mjs'
 
 const bloco = (id, nome, depende = 'nada') => `### Feature ${id} - ${nome}\n\n- **Problema:** x\n- **Depende de:** ${depende}.\n\n`
+
+const ghFalso = (a, remoto) => {
+  // GitHub falso: o PR é a branch do remoto, e o merge avança a develop de verdade.
+  gravar(`#!/usr/bin/env node
+const { execFileSync } = require('node:child_process')
+const fs = require('node:fs')
+const git = (...x) => execFileSync('git', ['-C', ${JSON.stringify(remoto)}, ...x], { encoding: 'utf8' }).trim()
+const [, acao, alvo] = process.argv.slice(2)
+if (acao === 'list') console.log(process.argv.includes('--jq') ? '' : '[]')
+else if (acao === 'view') {
+  const sha = git('rev-parse', alvo)
+  const mergeado = git('merge-base', 'develop', alvo) === sha
+  // Na primeira consulta de cada PR, o GitHub ainda mostra o commit anterior ao push.
+  const visto = ${JSON.stringify(join(a.base, 'visto-'))} + alvo.match(/\\d+/)[0]
+  const atrasado = !fs.existsSync(visto)
+  fs.writeFileSync(visto, '')
+  console.log(JSON.stringify({ number: Number(alvo.match(/\\d+/)[0]), state: mergeado ? 'MERGED' : 'OPEN', isDraft: false, baseRefName: 'develop', headRefOid: atrasado ? git('rev-parse', alvo + '~1') : sha, labels: [], mergeable: 'MERGEABLE', statusCheckRollup: [{ status: 'COMPLETED', conclusion: 'SUCCESS' }] }))
+} else if (acao === 'merge') {
+  fs.appendFileSync(${JSON.stringify(join(a.base, 'merges.txt'))}, alvo + '\\n')
+  git('update-ref', 'refs/heads/develop', process.argv[process.argv.indexOf('--match-head-commit') + 1])
+} else process.exit(1)
+`, a.bin, 'gh')
+}
 
 test('fila, status e mudança do bloco para as concluídas, no arquivo inicial de verdade', () => {
   const texto = `${ler(raiz, 'inicio/docs/visao-do-produto.md').trimEnd()}\n\n${bloco('002', 'Pão & Café', '001')}`
@@ -37,7 +61,7 @@ test('travas: protege as branches e não impede trazer a integração', () => {
 
 test('os textos do método não pedem dado que o script não tem', () => {
   const config = { projeto: 'P', repositorio: 'a/b', branch_principal: 'main', branch_integracao: 'main', comandos: { teste_afetado: ['a', 'b'], teste_completo: 'c' } }
-  const valores = { ...promptValues(config), ID: '1', NOME: 'n', SLUG: 's', DATA: 'd', RETOMADA: '', PR: '1', BRANCH: 'b', MOTIVO: 'm' }
+  const valores = { ...promptValues(config), ID: '1', NOME: 'n', SLUG: 's', DATA: 'd', RETOMADA: '', PARALELO: '', PR: '1', BRANCH: 'b', MOTIVO: 'm' }
   const textos = ['orquestrador.md', 'manutencao.md', ...readdirSync(join(raiz, 'metodo/agentes')).map((f) => `agentes/${f}`)]
   for (const f of textos) assert.doesNotMatch(fillPrompt(ler(raiz, 'metodo', f), valores), /\{\{/)
   assert.match(valores.COMANDOS, /`a` ou `b`/)
@@ -141,26 +165,7 @@ execSync('git checkout -q -b feat/' + slug + ' && git add app-' + id + '.txt && 
 fs.appendFileSync('.agents/pr-' + id + '.md', 'mudou')
 fs.writeFileSync('.agents/resultados/' + id + '.md', '# ' + id + '\\n\\n## Status\\n\\nentregue\\n\\n## PR\\n\\nhttps://github.com/fulano/padaria/pull/' + Number(id) + '\\n\\n## Precisa do dono\\n\\n- ' + (id === '002' ? 'escolher a cor' : 'Nenhuma.') + '\\n\\n## Para depois\\n\\n- segredo de produção da ' + id + '\\n')
 `, a.bin, 'claude')
-  // GitHub falso: o PR é a branch do remoto, e o merge avança a develop de verdade.
-  gravar(`#!/usr/bin/env node
-const { execFileSync } = require('node:child_process')
-const fs = require('node:fs')
-const git = (...x) => execFileSync('git', ['-C', ${JSON.stringify(remoto)}, ...x], { encoding: 'utf8' }).trim()
-const [, acao, alvo] = process.argv.slice(2)
-if (acao === 'list') console.log(process.argv.includes('--jq') ? '' : '[]')
-else if (acao === 'view') {
-  const sha = git('rev-parse', alvo)
-  const mergeado = git('merge-base', 'develop', alvo) === sha
-  // Na primeira consulta de cada PR, o GitHub ainda mostra o commit anterior ao push.
-  const visto = ${JSON.stringify(join(a.base, 'visto-'))} + alvo.match(/\\d+/)[0]
-  const atrasado = !fs.existsSync(visto)
-  fs.writeFileSync(visto, '')
-  console.log(JSON.stringify({ number: Number(alvo.match(/\\d+/)[0]), state: mergeado ? 'MERGED' : 'OPEN', isDraft: false, baseRefName: 'develop', headRefOid: atrasado ? git('rev-parse', alvo + '~1') : sha, labels: [], mergeable: 'MERGEABLE', statusCheckRollup: [{ status: 'COMPLETED', conclusion: 'SUCCESS' }] }))
-} else if (acao === 'merge') {
-  fs.appendFileSync(${JSON.stringify(join(a.base, 'merges.txt'))}, alvo + '\\n')
-  git('update-ref', 'refs/heads/develop', process.argv[process.argv.indexOf('--match-head-commit') + 1])
-} else process.exit(1)
-`, a.bin, 'gh')
+  ghFalso(a, remoto)
   for (const nome of ['claude', 'gh']) chmodSync(join(a.bin, nome), 0o755)
   a.env.METODO_INTERVALO_MERGE_MS = '20'
 
@@ -180,4 +185,114 @@ else if (acao === 'view') {
   assert.match(git(remoto, 'show', 'develop:docs/visao-do-produto.md'), /\| 001 \|.*✅/)
   assert.equal(git(remoto, 'ls-tree', '-r', '--name-only', 'develop', '.agents'), '', 'arquivo de trabalho do modo não entra na integração')
   assert.equal(git(remoto, 'rev-parse', 'main'), principal, 'a principal não muda')
+})
+
+test('paralelo: quantidade, portas por vaga e uma entrega por vez', async () => {
+  assert.equal(parallelFeatures({}), 1)
+  assert.equal(parallelFeatures({ features_em_paralelo: 2 }), 2)
+  for (const valor of [0, 5, 1.5, 'dois']) assert.throws(() => parallelFeatures({ features_em_paralelo: valor }), /de 1 a 4/)
+  assert.deepEqual(slotPorts({ portas: { WEB: 5173 } }, 2), { WEB: '5373' })
+  assert.deepEqual(slotPorts({}, 1), {})
+  assert.throws(() => slotPorts({ portas: { WEB: '5173' } }, 1), /WEB/)
+  const config = { projeto: 'P', repositorio: 'a/b', branch_principal: 'main', branch_integracao: 'main', usa_docker: 'sim', portas: { WEB: 5173 }, comandos: {} }
+  assert.match(promptValues(config, { n: 2, docker: 'autonomo-teste-2' }).TESTE_DOCKER, /-p autonomo-teste-2 up[\s\S]*-p autonomo-teste-2 down -v[\s\S]*WEB=5373/)
+  const naFila = singleFile()
+  const ordem = []
+  const passo = (nome, ms) => naFila(async () => {
+    ordem.push(`+${nome}`)
+    await new Promise((ok) => setTimeout(ok, ms))
+    ordem.push(`-${nome}`)
+    if (nome === 'a') throw new Error('falhou')
+    return nome
+  })
+  const [a, b] = await Promise.allSettled([passo('a', 20), passo('b', 1)])
+  assert.deepEqual([a.status, b.value, ordem], ['rejected', 'b', ['+a', '-a', '+b', '-b']])
+})
+
+test('paralelo: duas ao mesmo tempo, conflito resolvido antes do merge, e a que depende das duas por último', { skip: process.platform === 'win32' }, async () => {
+  const { a, projeto } = cenario({ extra: ['--integracao', 'develop'] })
+  const remoto = a.remoto('fulano/padaria')
+  gravar(`${ler(projeto, 'docs/visao-do-produto.md').trimEnd()}\n\n${bloco('002', 'Dois', '001')}${bloco('003', 'Tres', '001')}${bloco('004', 'Quatro', '002, 003')}`, projeto, 'docs/visao-do-produto.md')
+  const config = JSON.parse(ler(projeto, 'metodo.config.json'))
+  Object.assign(config, { merge_na_integracao: 'sim', features_em_paralelo: 2, portas: { WEB: 5000 } })
+  config.comandos.teste_completo = 'npm test'
+  gravar(JSON.stringify(config), projeto, 'metodo.config.json')
+  git(projeto, 'checkout', '-q', '-b', 'develop')
+  a.enviar(projeto, 'fila')
+
+  // A 002 e a 003 só terminam depois de verem que a outra começou, e as duas mudam o mesmo arquivo.
+  gravar(`#!/usr/bin/env node
+const { execSync } = require('node:child_process')
+const fs = require('node:fs')
+if (process.argv.includes('--version')) process.exit(0)
+const base = ${JSON.stringify(a.base)}
+const prompt = fs.readFileSync(0, 'utf8')
+const reparo = prompt.match(/PR #(\\d+) \\(branch \`([^\`]+)\`\\)/)
+if (reparo) {
+  try { execSync('git merge --no-edit origin/develop', { stdio: 'ignore' }); process.exit(5) } catch {}
+  fs.writeFileSync('comum.txt', 'as duas')
+  execSync('git add comum.txt && git commit -qm conflito && git push -q origin HEAD')
+  fs.appendFileSync(base + '/reparos.txt', reparo[1] + '\\n')
+  fs.writeFileSync('.agents/resultados/manutencao-' + reparo[1] + '.md', '# PR\\n\\n## Status\\n\\nmergeável\\n\\n## Precisa do dono\\n\\n- Nenhuma.\\n')
+  process.exit(0)
+}
+const [, slug, id] = prompt.match(/pasta \`specs\\/((\\d{3})-[^/]+)/)
+fs.writeFileSync(base + '/inicio-' + id, process.env.WEB + ' ' + process.cwd())
+const par = { '002': '003', '003': '002' }[id]
+for (let i = 0; par && !fs.existsSync(base + '/inicio-' + par); i += 1) {
+  if (i > 100) process.exit(6)
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100)
+}
+fs.writeFileSync('app-' + id + '.txt', 'feito')
+if (par) fs.writeFileSync('comum.txt', id)
+execSync('git checkout -q -b feat/' + slug + ' && git add *.txt && git commit -qm feat && git push -q origin HEAD')
+fs.writeFileSync('.agents/resultados/' + id + '.md', '# ' + id + '\\n\\n## Status\\n\\nentregue\\n\\n## PR\\n\\nhttps://github.com/fulano/padaria/pull/' + Number(id) + '\\n\\n## Precisa do dono\\n\\n- Nenhuma.\\n')
+`, a.bin, 'claude')
+  ghFalso(a, remoto)
+  for (const nome of ['claude', 'gh']) chmodSync(join(a.bin, nome), 0o755)
+  a.env.METODO_INTERVALO_MERGE_MS = '20'
+
+  assert.match(a.rodar(projeto, 'metodo/scripts/autonomo.mjs', 'liga').saida, /Até 2 features ao mesmo tempo/)
+  for (let i = 0; i < 250 && !existsSync(join(projeto, '.agents/relatorios')); i += 1) await new Promise((ok) => setTimeout(ok, 200))
+  await new Promise((ok) => setTimeout(ok, 300))
+  const estado = JSON.parse(ler(projeto, '.agents/modo.json'))
+  const registro = ler(projeto, '.agents/modo.log')
+  assert.deepEqual(estado.merges, { '001': null, '002': null, '003': null, '004': null }, registro)
+  assert.match(estado.fim, /Fila vazia/)
+  assert.deepEqual(estado.atuais, [])
+  const [dois, tres] = ['002', '003'].map((id) => ler(a.base, `inicio-${id}`).split(' '))
+  assert.deepEqual([dois[0], tres[0]].sort(), ['5100', '5200'], 'cada vaga tem as suas portas')
+  assert.notEqual(dois[1], tres[1], 'cada vaga tem a sua cópia')
+  assert.equal(ler(a.base, 'reparos.txt').trim().split('\n').length, 1, 'só a segunda a entrar precisou de manutenção')
+  assert.equal(git(remoto, 'show', 'develop:comum.txt'), 'as duas')
+  const visao = git(remoto, 'show', 'develop:docs/visao-do-produto.md')
+  for (const id of ['001', '002', '003', '004']) assert.match(visao, new RegExp(`\\| ${id} \\|.*✅`))
+  const relatorio = ler(estado.relatorio)
+  for (const id of ['002', '003', '004']) assert.match(relatorio, new RegExp(`\\*\\*${id}\\*\\*: entregue.*Mergeado na develop`))
+})
+
+test('paralelo: desliga --agora interrompe as duas e as duas são retomadas depois', { skip: process.platform === 'win32' }, async () => {
+  const { a, projeto } = cenario()
+  gravar(`${ler(projeto, 'docs/visao-do-produto.md').trimEnd()}\n\n${bloco('002', 'Dois')}`, projeto, 'docs/visao-do-produto.md')
+  const config = JSON.parse(ler(projeto, 'metodo.config.json'))
+  config.features_em_paralelo = 2
+  config.comandos.teste_completo = 'npm test'
+  gravar(JSON.stringify(config), projeto, 'metodo.config.json')
+  a.enviar(projeto, 'fila')
+  gravar(`#!/usr/bin/env node
+if (!process.argv.includes('--version')) setTimeout(() => {}, 60000)
+`, a.bin, 'claude')
+  chmodSync(join(a.bin, 'claude'), 0o755)
+  a.rodar(projeto, 'metodo/scripts/autonomo.mjs', 'liga')
+  const estado = () => JSON.parse(ler(projeto, '.agents/modo.json'))
+  for (let i = 0; i < 100 && estado().atuais.filter((item) => item.claudePid).length < 2; i += 1) await new Promise((ok) => setTimeout(ok, 200))
+  const pids = estado().atuais.map((item) => item.claudePid)
+  assert.equal(pids.length, 2, ler(projeto, '.agents/modo.log'))
+  assert.match(a.rodar(projeto, 'metodo/scripts/autonomo.mjs', 'status').saida, /na 001[\s\S]*na 002/)
+  a.rodar(projeto, 'metodo/scripts/autonomo.mjs', 'desliga', '--agora')
+  await new Promise((ok) => setTimeout(ok, 500))
+  // Processo encerrado pode aparecer como "Z" até o sistema recolhê-lo.
+  for (const pid of pids) assert.match(spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).stdout.trim(), /^(Z.*)?$/, 'a sessão foi encerrada')
+  assert.deepEqual(Object.keys(JSON.parse(ler(projeto, '.agents/retomar.json'))).sort(), ['001', '002'])
+  assert.match(a.rodar(projeto, 'metodo/scripts/autonomo.mjs', 'status').saida, /DESLIGADO/)
 })
