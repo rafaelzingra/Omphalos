@@ -7,6 +7,8 @@
   "branch_principal": "main",
   "branch_integracao": "{{INTEGRACAO}}",
   "merge_na_integracao": "não",
+  "features_em_paralelo": 1,
+  "portas": {},
   "limite_de_dados": "",
   "usa_docker": "não",
   "modelo_ia": "sonnet",
