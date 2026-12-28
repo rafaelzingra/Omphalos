@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { chmodSync, mkdirSync, readdirSync } from 'node:fs'
 import { test } from 'node:test'
 import { cenario, existsSync, git, gravar, join, ler, raiz } from './apoio.mjs'
-import { denyRules, fillPrompt, maintenanceTargets, markDone, mergeEnabled, mergeStep, moveDelivered, resultHold, promptValues, roadmap } from '../metodo/scripts/autonomo.mjs'
+import { addOwnerItem, denyRules, fillPrompt, maintenanceTargets, markDone, mergeEnabled, mergeStep, moveDelivered, resultHold, promptValues, roadmap } from '../metodo/scripts/autonomo.mjs'
 
 const bloco = (id, nome, depende = 'nada') => `### Feature ${id} - ${nome}\n\n- **Problema:** x\n- **Depende de:** ${depende}.\n\n`
 
@@ -41,6 +41,8 @@ test('os textos do método não pedem dado que o script não tem', () => {
   const textos = ['orquestrador.md', 'manutencao.md', ...readdirSync(join(raiz, 'metodo/agentes')).map((f) => `agentes/${f}`)]
   for (const f of textos) assert.doesNotMatch(fillPrompt(ler(raiz, 'metodo', f), valores), /\{\{/)
   assert.match(valores.COMANDOS, /`a` ou `b`/)
+  assert.match(valores.TESTE_DOCKER, /não usa Docker/)
+  assert.match(promptValues({ ...config, usa_docker: 'sim' }).TESTE_DOCKER, /docker compose -p autonomo-teste up/)
   assert.throws(() => fillPrompt('{{NADA}}', valores), /NADA/)
 })
 
@@ -93,6 +95,9 @@ test('merge na integração: só com a chave ligada e integração separada', ()
   assert.equal(mergeEnabled({ merge_na_integracao: 'sim', branch_principal: 'main', branch_integracao: 'develop' }), true)
   assert.throws(() => mergeEnabled({ merge_na_integracao: 'sim', branch_principal: 'main', branch_integracao: 'main' }), /separada/)
   assert.equal(resultHold({ status: 'entregue. Tudo certo', 'precisa do dono': '- Nenhuma.' }), null)
+  const depois = '\n## Para depois\n\n- x\n'
+  assert.equal(addOwnerItem(`## Precisa do dono\n\n- Nenhuma.\n${depois}`, '- y'), `## Precisa do dono\n\n- y\n${depois}`)
+  assert.equal(addOwnerItem(`## Precisa do dono\n\n- z\n${depois}`, '- y'), `## Precisa do dono\n\n- y\n- z\n${depois}`)
   for (const r of [{ status: 'draft', 'precisa do dono': '- Nenhuma.' }, { status: 'entregue', 'precisa do dono': '- escolher a cor' }, { status: 'entregue' }]) assert.ok(resultHold(r))
 })
 
@@ -128,7 +133,7 @@ if (process.argv.includes('--version')) process.exit(0)
 const [, slug, id] = fs.readFileSync(0, 'utf8').match(/pasta \`specs\\/((\\d{3})-[^/]+)/)
 fs.writeFileSync('app-' + id + '.txt', 'feito')
 execSync('git checkout -q -b feat/' + slug + ' && git add app-' + id + '.txt && git commit -qm feat && git push -q origin HEAD')
-fs.writeFileSync('.agents/resultados/' + id + '.md', '# ' + id + '\\n\\n## Status\\n\\nentregue\\n\\n## PR\\n\\nhttps://github.com/fulano/padaria/pull/' + Number(id) + '\\n\\n## Precisa do dono\\n\\n- ' + (id === '002' ? 'escolher a cor' : 'Nenhuma.') + '\\n')
+fs.writeFileSync('.agents/resultados/' + id + '.md', '# ' + id + '\\n\\n## Status\\n\\nentregue\\n\\n## PR\\n\\nhttps://github.com/fulano/padaria/pull/' + Number(id) + '\\n\\n## Precisa do dono\\n\\n- ' + (id === '002' ? 'escolher a cor' : 'Nenhuma.') + '\\n\\n## Para depois\\n\\n- segredo de produção da ' + id + '\\n')
 `, a.bin, 'claude')
   // GitHub falso: o PR é a branch do remoto, e o merge avança a develop de verdade.
   gravar(`#!/usr/bin/env node
@@ -159,7 +164,8 @@ else if (acao === 'view') {
   assert.equal(ler(a.base, 'merges.txt'), '1\n', 'só a 001 foi mergeada')
   assert.deepEqual(estado.puladas, [{ id: '003', motivo: 'aguarda merge de 002' }])
   const relatorio = ler(estado.relatorio)
-  assert.match(relatorio, /\*\*001\*\*.*Mergeado na develop\./)
+  assert.match(relatorio, /\*\*001\*\*.*Mergeado na develop\./, 'item em "Para depois" não segura o merge')
+  assert.match(relatorio, /## Para depois\n\n### 001\n\n- segredo de produção da 001/)
   assert.match(relatorio, /\*\*002\*\*.*Sem merge: há algo para você decidir/)
   assert.match(git(remoto, 'show', 'develop:docs/visao-do-produto.md'), /\| 001 \|.*✅/)
   assert.equal(git(remoto, 'rev-parse', 'main'), principal, 'a principal não muda')
