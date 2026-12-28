@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process'
 import { chmodSync, mkdirSync, readdirSync } from 'node:fs'
 import { test } from 'node:test'
 import { cenario, existsSync, git, gravar, join, ler, raiz } from './apoio.mjs'
-import { addOwnerItem, denyRules, fillPrompt, maintenanceTargets, markDone, mergeEnabled, mergeStep, moveDelivered, parallelFeatures, promptValues, resultHold, roadmap, singleFile, slotPorts } from '../metodo/scripts/autonomo.mjs'
+import { addOwnerItem, branchesToDelete, denyRules, fillPrompt, maintenanceTargets, markDone, mergeEnabled, mergeStep, moveDelivered, parallelFeatures, promptValues, resultHold, roadmap, singleFile, slotPorts } from '../metodo/scripts/autonomo.mjs'
 
 const bloco = (id, nome, depende = 'nada') => `### Feature ${id} - ${nome}\n\n- **Problema:** x\n- **Depende de:** ${depende}.\n\n`
 
@@ -14,7 +14,11 @@ const { execFileSync } = require('node:child_process')
 const fs = require('node:fs')
 const git = (...x) => execFileSync('git', ['-C', ${JSON.stringify(remoto)}, ...x], { encoding: 'utf8' }).trim()
 const [, acao, alvo] = process.argv.slice(2)
-if (acao === 'list') console.log(process.argv.includes('--jq') ? '' : '[]')
+if (acao === 'list' && process.argv.includes('merged')) {
+  // Já mergeadas: as feat/* contidas na develop e, sempre, uma branch de fora do modo.
+  const refs = git('for-each-ref', '--format=%(refname:short) %(objectname)', '--merged', 'develop', 'refs/heads/feat', 'refs/heads/claude').split('\\n').filter(Boolean)
+  console.log(JSON.stringify(refs.map((r) => ({ headRefName: r.split(' ')[0], headRefOid: r.split(' ')[1] }))))
+} else if (acao === 'list') console.log(process.argv.includes('--jq') ? '' : '[]')
 else if (acao === 'view') {
   const sha = git('rev-parse', alvo)
   const mergeado = git('merge-base', 'develop', alvo) === sha
@@ -48,6 +52,13 @@ test('manutenção: só PR do modo, com problema, sem pausa e sem trabalho recen
   const prs = [pr(1), pr(2, { labels: [{ name: 'pausado' }] }), pr(3, { body: 'manual' }), pr(4, { mergeable: 'MERGEABLE' }), pr(5, { mergeable: 'MERGEABLE', statusCheckRollup: [{ conclusion: 'FAILURE' }] })]
   assert.deepEqual(maintenanceTargets(prs).map((t) => t.number), [1, 5])
   assert.deepEqual(maintenanceTargets(prs, { lastCommitMs: () => Date.now() }), [])
+})
+
+test('limpeza: só apaga branch do modo, já mergeada, sem PR aberto e sem commit novo', () => {
+  const merged = ['feat/001-a', 'feat/002-b', 'feat/003-c', 'feat/004-d', 'claude/x', 'develop'].map((headRefName) => ({ headRefName, headRefOid: 'a' }))
+  const remoto = new Map([['001-a', 'a'], ['002-b', 'a'], ['003-c', 'novo']].map(([b, sha]) => [`refs/heads/feat/${b}`, sha]).concat([['refs/heads/claude/x', 'a'], ['refs/heads/develop', 'a']]))
+  assert.deepEqual(branchesToDelete(merged, remoto, new Set(['feat/002-b'])), [{ branch: 'feat/001-a', sha: 'a' }])
+  assert.deepEqual(branchesToDelete(merged, remoto, null), [], 'sem o gh, não apaga')
 })
 
 test('travas: protege as branches e não impede trazer a integração', () => {
@@ -151,6 +162,7 @@ test('com o merge ligado, segue pela fila e para no que depende do dono', { skip
   git(projeto, 'checkout', '-q', '-b', 'develop')
   a.enviar(projeto, 'fila')
   const principal = git(remoto, 'rev-parse', 'main')
+  git(remoto, 'branch', 'claude/reaproveitada', 'main')
 
   // A 002 é entregue com uma decisão do dono pendente: não entra, e a 003 espera.
   gravar(`#!/usr/bin/env node
@@ -183,6 +195,7 @@ fs.writeFileSync('.agents/resultados/' + id + '.md', '# ' + id + '\\n\\n## Statu
   assert.match(relatorio, /## Para depois\n\n### 001\n\n- segredo de produção da 001/)
   assert.match(relatorio, /\*\*002\*\*.*Sem merge: há algo para você decidir/)
   assert.match(git(remoto, 'show', 'develop:docs/visao-do-produto.md'), /\| 001 \|.*✅/)
+  assert.equal(git(remoto, 'for-each-ref', '--format=%(refname:short)', 'refs/heads/feat', 'refs/heads/claude'), 'claude/reaproveitada\nfeat/002-dois', 'apaga só a feature já mergeada')
   assert.equal(git(remoto, 'ls-tree', '-r', '--name-only', 'develop', '.agents'), '', 'arquivo de trabalho do modo não entra na integração')
   assert.equal(git(remoto, 'rev-parse', 'main'), principal, 'a principal não muda')
 })
