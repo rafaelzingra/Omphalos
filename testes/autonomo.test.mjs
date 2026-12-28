@@ -109,7 +109,10 @@ test('merge na integração: só PR do modo, sem impedimento e com CI verde', ()
   for (const extra of [{ state: 'CLOSED' }, { isDraft: true }, { baseRefName: 'main' }, { headRefOid: 'b' }, { labels: [{ name: 'pausado' }] }, { mergeable: 'CONFLICTING' },
     { statusCheckRollup: [check('SUCCESS'), check('FAILURE')] }, { statusCheckRollup: [{ state: 'ERROR' }] }]) assert.equal(passo(extra), 'parar', JSON.stringify(extra))
   for (const extra of [{ mergeable: 'UNKNOWN' }, { statusCheckRollup: [check('SUCCESS'), check('')] }, { statusCheckRollup: [{ state: 'PENDING' }] }]) assert.equal(passo(extra), 'esperar', JSON.stringify(extra))
-  for (const statusCheckRollup of [[], [check('SKIPPED')]]) assert.equal(passo({ statusCheckRollup }), 'sem-ci')
+  for (const statusCheckRollup of [[], [check('SKIPPED')]]) assert.equal(passo({ statusCheckRollup }), 'esperar-pouco')
+  const atrasado = (headRefOid) => mergeStep({ state: 'OPEN', baseRefName: 'develop', headRefOid }, { base: 'develop', sha: 'a', isOlder: (c) => c === 'anterior' }).acao
+  assert.equal(atrasado('anterior'), 'esperar-pouco')
+  assert.equal(atrasado('de-outra-pessoa'), 'parar')
 })
 
 test('com o merge ligado, segue pela fila e para no que depende do dono', { skip: process.platform === 'win32' }, async () => {
@@ -145,7 +148,11 @@ if (acao === 'list') console.log(process.argv.includes('--jq') ? '' : '[]')
 else if (acao === 'view') {
   const sha = git('rev-parse', alvo)
   const mergeado = git('merge-base', 'develop', alvo) === sha
-  console.log(JSON.stringify({ number: Number(alvo.match(/\\d+/)[0]), state: mergeado ? 'MERGED' : 'OPEN', isDraft: false, baseRefName: 'develop', headRefOid: sha, labels: [], mergeable: 'MERGEABLE', statusCheckRollup: [{ status: 'COMPLETED', conclusion: 'SUCCESS' }] }))
+  // Na primeira consulta de cada PR, o GitHub ainda mostra o commit anterior ao push.
+  const visto = ${JSON.stringify(join(a.base, 'visto-'))} + alvo.match(/\\d+/)[0]
+  const atrasado = !fs.existsSync(visto)
+  fs.writeFileSync(visto, '')
+  console.log(JSON.stringify({ number: Number(alvo.match(/\\d+/)[0]), state: mergeado ? 'MERGED' : 'OPEN', isDraft: false, baseRefName: 'develop', headRefOid: atrasado ? git('rev-parse', alvo + '~1') : sha, labels: [], mergeable: 'MERGEABLE', statusCheckRollup: [{ status: 'COMPLETED', conclusion: 'SUCCESS' }] }))
 } else if (acao === 'merge') {
   fs.appendFileSync(${JSON.stringify(join(a.base, 'merges.txt'))}, alvo + '\\n')
   git('update-ref', 'refs/heads/develop', process.argv[process.argv.indexOf('--match-head-commit') + 1])
