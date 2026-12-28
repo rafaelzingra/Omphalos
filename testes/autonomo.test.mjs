@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { chmodSync, mkdirSync, readdirSync } from 'node:fs'
 import { test } from 'node:test'
 import { cenario, existsSync, git, gravar, join, ler, raiz } from './apoio.mjs'
-import { denyRules, fillPrompt, maintenanceTargets, markDone, moveDelivered, promptValues, roadmap } from '../metodo/scripts/autonomo.mjs'
+import { denyRules, fillPrompt, maintenanceTargets, markDone, mergeEnabled, mergeStep, moveDelivered, resultHold, promptValues, roadmap } from '../metodo/scripts/autonomo.mjs'
 
 const bloco = (id, nome, depende = 'nada') => `### Feature ${id} - ${nome}\n\n- **Problema:** x\n- **Depende de:** ${depende}.\n\n`
 
@@ -86,4 +86,81 @@ fs.writeFileSync('.agents/resultados/001.md', '# 001\\n\\n## Status\\n\\nentregu
   assert.match(git(remoto, 'show', 'feat/001-base-do-projeto:docs/visao-concluidas.md'), /### Feature 001/)
   assert.equal(git(projeto, 'status', '--porcelain'), '', 'a cópia do dono não muda')
   assert.match(a.rodar(projeto, 'metodo/scripts/autonomo.mjs', 'status').saida, /DESLIGADO/)
+})
+
+test('merge na integração: só com a chave ligada e integração separada', () => {
+  assert.equal(mergeEnabled({ merge_na_integracao: 'não', branch_principal: 'main', branch_integracao: 'main' }), false)
+  assert.equal(mergeEnabled({ merge_na_integracao: 'sim', branch_principal: 'main', branch_integracao: 'develop' }), true)
+  assert.throws(() => mergeEnabled({ merge_na_integracao: 'sim', branch_principal: 'main', branch_integracao: 'main' }), /separada/)
+  assert.equal(resultHold({ status: 'entregue. Tudo certo', 'precisa do dono': '- Nenhuma.' }), null)
+  for (const r of [{ status: 'draft', 'precisa do dono': '- Nenhuma.' }, { status: 'entregue', 'precisa do dono': '- escolher a cor' }, { status: 'entregue' }]) assert.ok(resultHold(r))
+})
+
+test('merge na integração: só PR do modo, sem impedimento e com CI verde', () => {
+  const check = (conclusion) => ({ status: conclusion ? 'COMPLETED' : 'IN_PROGRESS', conclusion })
+  const passo = (extra) => mergeStep({ state: 'OPEN', isDraft: false, baseRefName: 'develop', headRefOid: 'a', labels: [], mergeable: 'MERGEABLE', statusCheckRollup: [check('SUCCESS'), check('SKIPPED')], ...extra }, { base: 'develop', sha: 'a' }).acao
+  assert.equal(passo(), 'mergear')
+  assert.equal(passo({ statusCheckRollup: [{ state: 'SUCCESS' }] }), 'mergear')
+  for (const extra of [{ state: 'CLOSED' }, { isDraft: true }, { baseRefName: 'main' }, { headRefOid: 'b' }, { labels: [{ name: 'pausado' }] }, { mergeable: 'CONFLICTING' },
+    { statusCheckRollup: [check('SUCCESS'), check('FAILURE')] }, { statusCheckRollup: [{ state: 'ERROR' }] }]) assert.equal(passo(extra), 'parar', JSON.stringify(extra))
+  for (const extra of [{ mergeable: 'UNKNOWN' }, { statusCheckRollup: [check('SUCCESS'), check('')] }, { statusCheckRollup: [{ state: 'PENDING' }] }]) assert.equal(passo(extra), 'esperar', JSON.stringify(extra))
+  for (const statusCheckRollup of [[], [check('SKIPPED')]]) assert.equal(passo({ statusCheckRollup }), 'sem-ci')
+})
+
+test('com o merge ligado, segue pela fila e para no que depende do dono', { skip: process.platform === 'win32' }, async () => {
+  const { a, projeto } = cenario({ extra: ['--integracao', 'develop'] })
+  const remoto = a.remoto('fulano/padaria')
+  gravar(`${ler(projeto, 'docs/visao-do-produto.md').trimEnd()}\n\n${bloco('002', 'Dois', '001')}${bloco('003', 'Tres', '002')}`, projeto, 'docs/visao-do-produto.md')
+  const config = JSON.parse(ler(projeto, 'metodo.config.json'))
+  assert.equal(config.merge_na_integracao, 'não', 'vem desligada')
+  config.comandos.teste_completo = 'npm test'
+  config.merge_na_integracao = 'sim'
+  gravar(JSON.stringify(config), projeto, 'metodo.config.json')
+  git(projeto, 'checkout', '-q', '-b', 'develop')
+  a.enviar(projeto, 'fila')
+  const principal = git(remoto, 'rev-parse', 'main')
+
+  // A 002 é entregue com uma decisão do dono pendente: não entra, e a 003 espera.
+  gravar(`#!/usr/bin/env node
+const { execSync } = require('node:child_process')
+const fs = require('node:fs')
+if (process.argv.includes('--version')) process.exit(0)
+const [, slug, id] = fs.readFileSync(0, 'utf8').match(/pasta \`specs\\/((\\d{3})-[^/]+)/)
+fs.writeFileSync('app-' + id + '.txt', 'feito')
+execSync('git checkout -q -b feat/' + slug + ' && git add app-' + id + '.txt && git commit -qm feat && git push -q origin HEAD')
+fs.writeFileSync('.agents/resultados/' + id + '.md', '# ' + id + '\\n\\n## Status\\n\\nentregue\\n\\n## PR\\n\\nhttps://github.com/fulano/padaria/pull/' + Number(id) + '\\n\\n## Precisa do dono\\n\\n- ' + (id === '002' ? 'escolher a cor' : 'Nenhuma.') + '\\n')
+`, a.bin, 'claude')
+  // GitHub falso: o PR é a branch do remoto, e o merge avança a develop de verdade.
+  gravar(`#!/usr/bin/env node
+const { execFileSync } = require('node:child_process')
+const fs = require('node:fs')
+const git = (...x) => execFileSync('git', ['-C', ${JSON.stringify(remoto)}, ...x], { encoding: 'utf8' }).trim()
+const [, acao, alvo] = process.argv.slice(2)
+if (acao === 'list') console.log(process.argv.includes('--jq') ? '' : '[]')
+else if (acao === 'view') {
+  const sha = git('rev-parse', alvo)
+  const mergeado = git('merge-base', 'develop', alvo) === sha
+  console.log(JSON.stringify({ number: Number(alvo.match(/\\d+/)[0]), state: mergeado ? 'MERGED' : 'OPEN', isDraft: false, baseRefName: 'develop', headRefOid: sha, labels: [], mergeable: 'MERGEABLE', statusCheckRollup: [{ status: 'COMPLETED', conclusion: 'SUCCESS' }] }))
+} else if (acao === 'merge') {
+  fs.appendFileSync(${JSON.stringify(join(a.base, 'merges.txt'))}, alvo + '\\n')
+  git('update-ref', 'refs/heads/develop', process.argv[process.argv.indexOf('--match-head-commit') + 1])
+} else process.exit(1)
+`, a.bin, 'gh')
+  for (const nome of ['claude', 'gh']) chmodSync(join(a.bin, nome), 0o755)
+  a.env.METODO_INTERVALO_MERGE_MS = '20'
+
+  const r = a.rodar(projeto, 'metodo/scripts/autonomo.mjs', 'liga')
+  assert.match(r.saida, /entra sozinho na develop/, r.saida)
+  for (let i = 0; i < 150 && !existsSync(join(projeto, '.agents/relatorios')); i += 1) await new Promise((ok) => setTimeout(ok, 200))
+  await new Promise((ok) => setTimeout(ok, 300))
+  const estado = JSON.parse(ler(projeto, '.agents/modo.json'))
+  const registro = ler(projeto, '.agents/modo.log')
+  assert.deepEqual(estado.tentadas, ['001', '002'], registro)
+  assert.equal(ler(a.base, 'merges.txt'), '1\n', 'só a 001 foi mergeada')
+  assert.deepEqual(estado.puladas, [{ id: '003', motivo: 'aguarda merge de 002' }])
+  const relatorio = ler(estado.relatorio)
+  assert.match(relatorio, /\*\*001\*\*.*Mergeado na develop\./)
+  assert.match(relatorio, /\*\*002\*\*.*Sem merge: há algo para você decidir/)
+  assert.match(git(remoto, 'show', 'develop:docs/visao-do-produto.md'), /\| 001 \|.*✅/)
+  assert.equal(git(remoto, 'rev-parse', 'main'), principal, 'a principal não muda')
 })

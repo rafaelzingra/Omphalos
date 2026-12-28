@@ -6,6 +6,7 @@
   "atualizar_metodo": "{{ATUALIZAR}}",
   "branch_principal": "main",
   "branch_integracao": "{{INTEGRACAO}}",
+  "merge_na_integracao": "não",
   "limite_de_dados": "",
   "usa_docker": "não",
   "modelo_ia": "sonnet",
