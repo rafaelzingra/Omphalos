@@ -135,7 +135,10 @@ const fs = require('node:fs')
 if (process.argv.includes('--version')) process.exit(0)
 const [, slug, id] = fs.readFileSync(0, 'utf8').match(/pasta \`specs\\/((\\d{3})-[^/]+)/)
 fs.writeFileSync('app-' + id + '.txt', 'feito')
-execSync('git checkout -q -b feat/' + slug + ' && git add app-' + id + '.txt && git commit -qm feat && git push -q origin HEAD')
+fs.writeFileSync('.agents/pr-' + id + '.md', 'corpo')
+execSync('git checkout -q -b feat/' + slug + ' && git add app-' + id + '.txt && git add -f .agents/pr-' + id + '.md && git commit -qm feat && git push -q origin HEAD')
+// Um agente pôs no git um arquivo de trabalho do modo e mexeu nele depois.
+fs.appendFileSync('.agents/pr-' + id + '.md', 'mudou')
 fs.writeFileSync('.agents/resultados/' + id + '.md', '# ' + id + '\\n\\n## Status\\n\\nentregue\\n\\n## PR\\n\\nhttps://github.com/fulano/padaria/pull/' + Number(id) + '\\n\\n## Precisa do dono\\n\\n- ' + (id === '002' ? 'escolher a cor' : 'Nenhuma.') + '\\n\\n## Para depois\\n\\n- segredo de produção da ' + id + '\\n')
 `, a.bin, 'claude')
   // GitHub falso: o PR é a branch do remoto, e o merge avança a develop de verdade.
@@ -175,5 +178,6 @@ else if (acao === 'view') {
   assert.match(relatorio, /## Para depois\n\n### 001\n\n- segredo de produção da 001/)
   assert.match(relatorio, /\*\*002\*\*.*Sem merge: há algo para você decidir/)
   assert.match(git(remoto, 'show', 'develop:docs/visao-do-produto.md'), /\| 001 \|.*✅/)
+  assert.equal(git(remoto, 'ls-tree', '-r', '--name-only', 'develop', '.agents'), '', 'arquivo de trabalho do modo não entra na integração')
   assert.equal(git(remoto, 'rev-parse', 'main'), principal, 'a principal não muda')
 })
