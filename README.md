@@ -58,7 +58,7 @@ Uma correção de defeito ou um ajuste de documentação não passa por tudo iss
 
 - **Pragmatismo vence cerimônia.** Uma etapa que não muda o resultado não existe.
 - **A menor solução que atende ao pedido.** Reutilizar, depois adaptar, só então criar.
-- **Quem fez não aprova.** Um agente escreve, outro revisa, e o merge é sempre seu.
+- **Quem fez não aprova.** Um agente escreve, outro revisa, e a branch principal só recebe o que você aprovar.
 
 ## 🤖 Modo autônomo
 
@@ -71,7 +71,7 @@ Uma correção de defeito ou um ajuste de documentação não passa por tudo iss
 | **Dev** | Implementa e testa |
 | **Revisor** | Revisa o código e as telas |
 
-Eles trabalham em uma cópia separada do projeto e têm travas para não fazer merge. Ao desligar, você recebe um relatório que começa pelo que precisa de você. Requisitos e limites estão em [modo autônomo](metodo/modo-autonomo.md).
+Eles trabalham em uma cópia separada do projeto e têm travas para não fazer merge. Se você quiser, o PR pronto e com CI verde entra sozinho na branch de integração, e o modo segue pela fila até acabar ou precisar de você. Ao desligar, você recebe um relatório que começa pelo que precisa de você. Requisitos e limites estão em [modo autônomo](metodo/modo-autonomo.md).
 
 ## 🔄 Como as melhorias circulam
 
